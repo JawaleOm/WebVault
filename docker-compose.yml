@@ -1,0 +1,238 @@
+version: '3.9'
+
+services:
+  # ─── PostgreSQL Database ───
+  postgres:
+    image: postgres:15-alpine
+    container_name: webvault-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-webvault}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-webvault_secret}
+      POSTGRES_DB: ${POSTGRES_DB:-webvault}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U webvault"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─── Redis Cache & Celery Broker ───
+  redis:
+    image: redis:7-alpine
+    container_name: webvault-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─── Meilisearch Full-Text Search ───
+  meilisearch:
+    image: getmeili/meilisearch:latest
+    container_name: webvault-meilisearch
+    restart: unless-stopped
+    environment:
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:-webvault_meili_key}
+      MEILI_NO_ANALYTICS: "true"
+    ports:
+      - "7700:7700"
+    volumes:
+      - meilisearch_data:/meili_data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:7700/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─── Ollama Local LLM Runtime ───
+  ollama:
+    image: ollama/ollama:latest
+    container_name: webvault-ollama
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    deploy:
+      resources:
+        limits:
+          memory: 6G
+
+  # ─── FastAPI Backend ───
+  backend:
+    build:
+      context: ./webvault-backend
+      dockerfile: Dockerfile
+    container_name: webvault-backend
+    restart: unless-stopped
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-webvault}:${POSTGRES_PASSWORD:-webvault_secret}@postgres:5432/${POSTGRES_DB:-webvault}
+      - DATABASE_URL_SYNC=postgresql://${POSTGRES_USER:-webvault}:${POSTGRES_PASSWORD:-webvault_secret}@postgres:5432/${POSTGRES_DB:-webvault}
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/1
+      - MEILISEARCH_URL=http://meilisearch:7700
+      - MEILI_MASTER_KEY=${MEILI_MASTER_KEY:-webvault_meili_key}
+      - OLLAMA_BASE_URL=http://ollama:11434
+      - JWT_SECRET=${JWT_SECRET:-super-secret-jwt-key-change-in-production}
+      - CORS_ORIGINS=http://localhost:3000,http://frontend:3000
+      - UPLOAD_DIR=/app/uploads
+      - EXPORT_DIR=/app/exports
+    ports:
+      - "8000:8000"
+    volumes:
+      - backend_uploads:/app/uploads
+      - backend_exports:/app/exports
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      meilisearch:
+        condition: service_healthy
+
+  # ─── Celery Crawl Worker ───
+  celery-crawl:
+    build:
+      context: ./webvault-backend
+      dockerfile: Dockerfile
+    container_name: webvault-celery-crawl
+    command: celery -A celery_app worker -Q crawl -c 2 --loglevel=info -n crawl@%h
+    restart: unless-stopped
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-webvault}:${POSTGRES_PASSWORD:-webvault_secret}@postgres:5432/${POSTGRES_DB:-webvault}
+      - DATABASE_URL_SYNC=postgresql://${POSTGRES_USER:-webvault}:${POSTGRES_PASSWORD:-webvault_secret}@postgres:5432/${POSTGRES_DB:-webvault}
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/1
+      - MEILISEARCH_URL=http://meilisearch:7700
+      - MEILI_MASTER_KEY=${MEILI_MASTER_KEY:-webvault_meili_key}
+      - OLLAMA_BASE_URL=http://ollama:11434
+      - UPLOAD_DIR=/app/uploads
+      - EXPORT_DIR=/app/exports
+    volumes:
+      - backend_uploads:/app/uploads
+      - backend_exports:/app/exports
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # ─── Celery Extraction Worker ───
+  celery-extraction:
+    build:
+      context: ./webvault-backend
+      dockerfile: Dockerfile
+    container_name: webvault-celery-extraction
+    command: celery -A celery_app worker -Q extraction -c 4 --loglevel=info -n extraction@%h
+    restart: unless-stopped
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-webvault}:${POSTGRES_PASSWORD:-webvault_secret}@postgres:5432/${POSTGRES_DB:-webvault}
+      - DATABASE_URL_SYNC=postgresql://${POSTGRES_USER:-webvault}:${POSTGRES_PASSWORD:-webvault_secret}@postgres:5432/${POSTGRES_DB:-webvault}
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/1
+      - MEILISEARCH_URL=http://meilisearch:7700
+      - MEILI_MASTER_KEY=${MEILI_MASTER_KEY:-webvault_meili_key}
+      - OLLAMA_BASE_URL=http://ollama:11434
+      - UPLOAD_DIR=/app/uploads
+      - EXPORT_DIR=/app/exports
+    volumes:
+      - backend_uploads:/app/uploads
+      - backend_exports:/app/exports
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # ─── Celery AI Worker ───
+  celery-ai:
+    build:
+      context: ./webvault-backend
+      dockerfile: Dockerfile
+    container_name: webvault-celery-ai
+    command: celery -A celery_app worker -Q ai -c 1 --loglevel=info -n ai@%h
+    restart: unless-stopped
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-webvault}:${POSTGRES_PASSWORD:-webvault_secret}@postgres:5432/${POSTGRES_DB:-webvault}
+      - DATABASE_URL_SYNC=postgresql://${POSTGRES_USER:-webvault}:${POSTGRES_PASSWORD:-webvault_secret}@postgres:5432/${POSTGRES_DB:-webvault}
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/1
+      - MEILISEARCH_URL=http://meilisearch:7700
+      - MEILI_MASTER_KEY=${MEILI_MASTER_KEY:-webvault_meili_key}
+      - OLLAMA_BASE_URL=http://ollama:11434
+      - UPLOAD_DIR=/app/uploads
+      - EXPORT_DIR=/app/exports
+    volumes:
+      - backend_uploads:/app/uploads
+      - backend_exports:/app/exports
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # ─── Celery Index Worker ───
+  celery-index:
+    build:
+      context: ./webvault-backend
+      dockerfile: Dockerfile
+    container_name: webvault-celery-index
+    command: celery -A celery_app worker -Q index -c 2 --loglevel=info -n index@%h
+    restart: unless-stopped
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-webvault}:${POSTGRES_PASSWORD:-webvault_secret}@postgres:5432/${POSTGRES_DB:-webvault}
+      - DATABASE_URL_SYNC=postgresql://${POSTGRES_USER:-webvault}:${POSTGRES_PASSWORD:-webvault_secret}@postgres:5432/${POSTGRES_DB:-webvault}
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/1
+      - MEILISEARCH_URL=http://meilisearch:7700
+      - MEILI_MASTER_KEY=${MEILI_MASTER_KEY:-webvault_meili_key}
+      - OLLAMA_BASE_URL=http://ollama:11434
+      - UPLOAD_DIR=/app/uploads
+      - EXPORT_DIR=/app/exports
+    volumes:
+      - backend_uploads:/app/uploads
+      - backend_exports:/app/exports
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      meilisearch:
+        condition: service_healthy
+
+  # ─── Next.js Frontend ───
+  frontend:
+    build:
+      context: ./webvault-frontend
+      dockerfile: Dockerfile
+    container_name: webvault-frontend
+    restart: unless-stopped
+    environment:
+      - NEXT_PUBLIC_API_URL=http://localhost:8000/api/v1
+      - NEXT_PUBLIC_WS_URL=ws://localhost:8000/api/v1/ws
+    ports:
+      - "3000:3000"
+    depends_on:
+      - backend
+
+volumes:
+  postgres_data:
+  redis_data:
+  meilisearch_data:
+  ollama_data:
+  backend_uploads:
+  backend_exports:
